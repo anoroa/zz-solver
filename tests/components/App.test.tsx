@@ -432,3 +432,33 @@ describe('copying the scramble', () => {
     expect(screen.getByTestId('copy-scramble')).toHaveTextContent('');
   });
 });
+
+describe('solver cancellation', () => {
+  it('keeps the Cancel button enabled while generating and returns to idle when clicked', async () => {
+    class HangingWorker {
+      addEventListener(): void {}
+      removeEventListener(): void {}
+      postMessage(): void {}
+      terminate(): void {}
+    }
+
+    vi.stubGlobal('Worker', HangingWorker);
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+
+      await user.click(screen.getByTestId('random-scramble-button'));
+      await user.click(screen.getByRole('button', { name: /generate solutions/i }));
+
+      const cancel = await screen.findByRole('button', { name: /^cancel$/i });
+      expect(cancel).not.toBeDisabled();
+
+      await user.click(cancel);
+
+      expect(await screen.findByRole('button', { name: /generate solutions/i })).toBeInTheDocument();
+      expect(screen.queryByText(/searching for solutions/i)).not.toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});

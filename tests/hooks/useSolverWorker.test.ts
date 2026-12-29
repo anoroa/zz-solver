@@ -1,4 +1,4 @@
-import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook } from '@testing-library/react';
 import { useSolverWorker } from '../../src/hooks/useSolverWorker';
 import { createSolvedCube, applyMoves, parseAlgorithm } from '../../src/cube';
@@ -287,5 +287,134 @@ describe('useSolverWorker — reset', () => {
     expect(hook.result.current.requested).toBe(0);
     expect(hook.result.current.found).toBe(0);
     expect(hook.result.current.error).toBeNull();
+  });
+});
+
+describe('useSolverWorker — web worker integration', () => {
+  class FakeWorker {
+    static instances: FakeWorker[] = [];
+    static lastOptions: WorkerOptions | undefined;
+
+    readonly url: string | URL;
+    readonly listeners = new Map<string, Set<(event: any) => void>>();
+    readonly posted: any[] = [];
+    terminated = false;
+
+    constructor(url: string | URL, options?: WorkerOptions) {
+      this.url = url;
+      FakeWorker.lastOptions = options;
+      FakeWorker.instances.push(this);
+    }
+
+    addEventListener(type: string, listener: (event: any) => void): void {
+      let set = this.listeners.get(type);
+      if (!set) {
+        set = new Set();
+        this.listeners.set(type, set);
+      }
+      set.add(listener);
+    }
+
+    removeEventListener(type: string, listener: (event: any) => void): void {
+      this.listeners.get(type)?.delete(listener);
+    }
+
+    postMessage(message: any): void {
+      this.posted.push(message);
+    }
+
+    terminate(): void {
+      this.terminated = true;
+    }
+
+    emit(type: string, event: any): void {
+      for (const listener of this.listeners.get(type) ?? []) listener(event);
+    }
+  }
+
+  beforeEach(() => {
+    FakeWorker.instances = [];
+    FakeWorker.lastOptions = undefined;
+    vi.stubGlobal('Worker', FakeWorker);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('creates a module worker and completes when the worker responds', async () => {
+    const hook = renderHook(() => useSolverWorker());
+    const promise = hook.result.current.generateSolutions(createTestCube(), {
+      maxSolutions: 1,
+    });
+
+    expect(FakeWorker.instances).toHaveLength(1);
+    expect(FakeWorker.lastOptions).toEqual({ type: 'module' });
+
+    const worker = FakeWorker.instances[0];
+    await vi.waitFor(() => expect(worker.posted).toHaveLength(1));
+    const request = worker.posted[0];
+    expect(request.type).toBe('generate');
+
+    worker.emit('message', {
+      data: {
+        type: 'result',
+        requestId: request.requestId,
+        result: createMockResult(1),
+      },
+    });
+
+    await promise;
+    await vi.waitFor(() => {
+      expect(hook.result.current.status).toBe('completed');
+    });
+    expect(hook.result.current.found).toBe(1);
+    expect(hook.result.current.solutions).toHaveLength(1);
+  });
+
+  it('surfaces worker load/runtime errors instead of hanging', async () => {
+    const hook = renderHook(() => useSolverWorker());
+    const promise = hook.result.current.generateSolutions(createTestCube(), {
+      maxSolutions: 1,
+    });
+
+    const worker = FakeWorker.instances[0];
+    await vi.waitFor(() => expect(worker.posted).toHaveLength(1));
+
+    worker.emit('error', { message: 'Cannot use import statement outside a module' });
+
+    await expect(promise).rejects.toThrow(
+      'Cannot use import statement outside a module',
+    );
+    await vi.waitFor(() => {
+      expect(hook.result.current.status).toBe('error');
+    });
+    expect(hook.result.current.error).toBe(
+      'Cannot use import statement outside a module',
+    );
+    expect(worker.terminated).toBe(true);
+  });
+
+  it('cancels an in-flight worker request', async () => {
+    const hook = renderHook(() => useSolverWorker());
+    const promise = hook.result.current.generateSolutions(createTestCube(), {
+      maxSolutions: 1,
+    });
+
+    const worker = FakeWorker.instances[0];
+    await vi.waitFor(() => expect(worker.posted).toHaveLength(1));
+    const request = worker.posted[0];
+
+    hook.result.current.cancel();
+
+    await expect(promise).rejects.toThrow('Cancelled by user.');
+    await vi.waitFor(() => {
+      expect(hook.result.current.status).toBe('idle');
+    });
+    expect(
+      worker.posted.some(
+        (message) => message.type === 'cancel' && message.requestId === request.requestId,
+      ),
+    ).toBe(true);
   });
 });

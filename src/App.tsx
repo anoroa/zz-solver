@@ -297,7 +297,6 @@ export default function App() {
                       <button
                         type="button"
                         className="btn btn--primary btn--block"
-                        disabled
                         onClick={handleCancel}
                       >
                         <Icon name="lock" size={15} />

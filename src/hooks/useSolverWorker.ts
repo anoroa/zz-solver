@@ -129,6 +129,7 @@ export function useSolverWorker(): UseSolverWorkerReturn {
         try {
           workerRef.current = new Worker(
             new URL('../solver/worker.ts', import.meta.url),
+            { type: 'module' },
           );
         } catch {
           // Worker creation failed; leave workerRef.current as null.
@@ -144,6 +145,13 @@ export function useSolverWorker(): UseSolverWorkerReturn {
         const worker = workerRef.current;
 
         const result = await new Promise<MultipleSolutionsResult>((resolve, reject) => {
+          const cleanup = (): void => {
+            worker.removeEventListener('message', onMessage);
+            worker.removeEventListener('error', onWorkerError);
+            worker.removeEventListener('messageerror', onMessageError);
+            controller.signal.removeEventListener('abort', onAbort);
+          };
+
           const onMessage = (event: MessageEvent<{
             readonly type: 'progress' | 'result' | 'error';
             readonly requestId: string;
@@ -160,29 +168,69 @@ export function useSolverWorker(): UseSolverWorkerReturn {
             if (event.data.type === 'result') {
               const result = event.data.result;
               if (!result) {
+                cleanup();
+                setStatus('error');
+                setError('Worker returned an empty result.');
                 reject(new Error('Worker returned an empty result.'));
-                worker.removeEventListener('message', onMessage);
                 return;
               }
+              cleanup();
               setStatus('completed');
               setFound(result.found);
               setSolutions(result.solutions);
               setProgress(null);
               resolve(result);
-              worker.removeEventListener('message', onMessage);
               return;
             }
             if (event.data.type === 'error') {
+              const message = event.data.error ?? 'Worker error.';
+              cleanup();
               setStatus('error');
-              setError(event.data.error ?? 'Worker error.');
+              setError(message);
               setProgress(null);
-              reject(new Error(event.data.error ?? 'Worker error.'));
-              worker.removeEventListener('message', onMessage);
+              reject(new Error(message));
               return;
             }
           };
 
+          // Fires when the worker script fails to load or throws an uncaught
+          // error. Without this the promise would hang forever with no result.
+          const onWorkerError = (event: ErrorEvent): void => {
+            if (controller.signal.aborted) return;
+            const message =
+              event.message || 'Solver worker failed to start or crashed.';
+            cleanup();
+            worker.terminate();
+            if (workerRef.current === worker) workerRef.current = null;
+            setStatus('error');
+            setError(message);
+            setProgress(null);
+            reject(new Error(message));
+          };
+
+          const onMessageError = (): void => {
+            if (controller.signal.aborted) return;
+            const message = 'Solver worker returned an unreadable message.';
+            cleanup();
+            setStatus('error');
+            setError(message);
+            setProgress(null);
+            reject(new Error(message));
+          };
+
+          // Abort handler for cancellation.
+          const onAbort = (): void => {
+            cleanup();
+            worker.postMessage({ type: 'cancel', requestId: newRequestId });
+            setStatus('idle');
+            setProgress(null);
+            reject(new Error('Cancelled by user.'));
+          };
+
           worker.addEventListener('message', onMessage);
+          worker.addEventListener('error', onWorkerError);
+          worker.addEventListener('messageerror', onMessageError);
+          controller.signal.addEventListener('abort', onAbort);
 
           worker.postMessage({
             type: 'generate',
@@ -192,15 +240,6 @@ export function useSolverWorker(): UseSolverWorkerReturn {
               maxSolutions,
               limits: options?.limits,
             },
-          });
-
-          // Abort handler for cancellation.
-          controller.signal.addEventListener('abort', () => {
-            worker.postMessage({ type: 'cancel', requestId: newRequestId });
-            worker.removeEventListener('message', onMessage);
-            setStatus('idle');
-            setProgress(null);
-            reject(new Error('Cancelled by user.'));
           });
         });
 
